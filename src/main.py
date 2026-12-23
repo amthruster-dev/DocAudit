@@ -1,18 +1,19 @@
 """
 DocAudit - Document scanning and verification tool.
 
-Compares a target scanned/photographed document against a blank template
-and a fully-completed reference to detect which fields are missing, and
-produces an annotated image marking incomplete areas in red rectangles.
+Keeps a library of known document types (blank + fully-completed reference
+images). When you upload a new scan, DocAudit recognizes which document type
+it is and checks it against that stored reference, marking incomplete areas
+in red rectangles on a downloadable copy.
 """
 
 import sys
 import os
 import cv2
-import numpy as np
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QFileDialog, QMessageBox, QFrame
+    QPushButton, QLabel, QFileDialog, QMessageBox, QFrame, QTabWidget,
+    QListWidget, QListWidgetItem, QInputDialog, QLineEdit
 )
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtCore import Qt
@@ -21,9 +22,10 @@ from aligner import align_image
 from field_detector import detect_fields
 from comparer import classify_fields
 from annotator import draw_missing_fields
+from library import DocumentLibrary
 
 
-class DropSlot(QFrame):
+class ImageSlot(QFrame):
     """A labeled upload slot with preview and browse button."""
 
     def __init__(self, title):
@@ -53,7 +55,7 @@ class DropSlot(QFrame):
     def browse(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Select image", "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.tiff *.pdf)"
+            "Images (*.png *.jpg *.jpeg *.bmp *.tiff)"
         )
         if path:
             self.set_path(path)
@@ -69,62 +71,73 @@ class DropSlot(QFrame):
             self.preview.setText(os.path.basename(path))
 
 
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("DocAudit")
-        self.resize(800, 520)
+class CheckTab(QWidget):
+    """Upload a scan; DocAudit matches it to a known document type and checks it."""
 
-        central = QWidget()
+    def __init__(self, library: DocumentLibrary):
+        super().__init__()
+        self.library = library
+        self._result_image = None
+
         root = QVBoxLayout()
 
-        slots_layout = QHBoxLayout()
-        self.blank_slot = DropSlot("Blank Template")
-        self.filled_slot = DropSlot("Fully Completed Reference")
-        self.target_slot = DropSlot("Document to Check")
-        slots_layout.addWidget(self.blank_slot)
-        slots_layout.addWidget(self.filled_slot)
-        slots_layout.addWidget(self.target_slot)
+        self.target_slot = ImageSlot("Document to Check")
+        root.addWidget(self.target_slot)
 
         self.scan_btn = QPushButton("Scan")
         self.scan_btn.setMinimumHeight(40)
         self.scan_btn.clicked.connect(self.run_scan)
+        root.addWidget(self.scan_btn)
+
+        self.match_label = QLabel("")
+        self.match_label.setAlignment(Qt.AlignCenter)
+        root.addWidget(self.match_label)
 
         self.result_label = QLabel("")
         self.result_label.setAlignment(Qt.AlignCenter)
         self.result_label.setWordWrap(True)
+        root.addWidget(self.result_label)
 
         self.result_preview = QLabel()
         self.result_preview.setAlignment(Qt.AlignCenter)
         self.result_preview.setMinimumHeight(220)
+        root.addWidget(self.result_preview)
 
         self.download_btn = QPushButton("Download Annotated Image")
         self.download_btn.setEnabled(False)
         self.download_btn.clicked.connect(self.download_result)
-
-        root.addLayout(slots_layout)
-        root.addWidget(self.scan_btn)
-        root.addWidget(self.result_label)
-        root.addWidget(self.result_preview)
         root.addWidget(self.download_btn)
 
-        central.setLayout(root)
-        self.setCentralWidget(central)
-
-        self._result_image = None
+        self.setLayout(root)
 
     def run_scan(self):
-        if not (self.blank_slot.path and self.filled_slot.path and self.target_slot.path):
-            QMessageBox.warning(self, "Missing files", "Please select all three documents.")
+        if not self.target_slot.path:
+            QMessageBox.warning(self, "Missing file", "Please select a document to check.")
             return
 
-        try:
-            blank = cv2.imread(self.blank_slot.path)
-            filled = cv2.imread(self.filled_slot.path)
-            target = cv2.imread(self.target_slot.path)
+        target = cv2.imread(self.target_slot.path)
+        if target is None:
+            QMessageBox.critical(self, "Error", "Could not read the selected image.")
+            return
 
-            if blank is None or filled is None or target is None:
-                raise ValueError("One or more images could not be read.")
+        entry, distance = self.library.match(target)
+        if entry is None:
+            QMessageBox.information(
+                self, "Unknown document",
+                "This doesn't match any document type in your library yet.\n"
+                "Add it first in the \"Document Library\" tab (blank + fully completed version)."
+            )
+            self.match_label.setText("No match found in library.")
+            self.result_label.setText("")
+            self.result_preview.clear()
+            self.download_btn.setEnabled(False)
+            return
+
+        self.match_label.setText(f"Matched to: {entry.name}")
+
+        try:
+            blank = cv2.imread(entry.blank_path)
+            filled = cv2.imread(entry.filled_path)
 
             aligned_target = align_image(blank, target)
             aligned_filled = align_image(blank, filled)
@@ -166,6 +179,124 @@ class MainWindow(QMainWindow):
         )
         if path:
             cv2.imwrite(path, self._result_image)
+
+
+class LibraryTab(QWidget):
+    """Add, view and remove known document types (blank + filled reference)."""
+
+    def __init__(self, library: DocumentLibrary):
+        super().__init__()
+        self.library = library
+
+        root = QHBoxLayout()
+
+        left = QVBoxLayout()
+        self.list_widget = QListWidget()
+        self.list_widget.currentItemChanged.connect(self._on_select)
+        left.addWidget(QLabel("Stored document types:"))
+        left.addWidget(self.list_widget)
+
+        self.remove_btn = QPushButton("Remove Selected")
+        self.remove_btn.clicked.connect(self.remove_selected)
+        left.addWidget(self.remove_btn)
+
+        right = QVBoxLayout()
+        slots = QHBoxLayout()
+        self.blank_slot = ImageSlot("Blank Template")
+        self.filled_slot = ImageSlot("Fully Completed Reference")
+        slots.addWidget(self.blank_slot)
+        slots.addWidget(self.filled_slot)
+        right.addLayout(slots)
+
+        self.add_btn = QPushButton("Add to Library")
+        self.add_btn.setMinimumHeight(40)
+        self.add_btn.clicked.connect(self.add_document)
+        right.addWidget(self.add_btn)
+
+        self.preview_label = QLabel()
+        self.preview_label.setAlignment(Qt.AlignCenter)
+        self.preview_label.setMinimumHeight(200)
+        right.addWidget(self.preview_label)
+
+        root.addLayout(left, 1)
+        root.addLayout(right, 2)
+        self.setLayout(root)
+
+        self.refresh_list()
+
+    def refresh_list(self):
+        self.list_widget.clear()
+        for entry in self.library.list_documents():
+            item = QListWidgetItem(entry.name)
+            item.setData(Qt.UserRole, entry.doc_id)
+            self.list_widget.addItem(item)
+
+    def _on_select(self, current, previous):
+        if current is None:
+            self.preview_label.clear()
+            return
+        doc_id = current.data(Qt.UserRole)
+        entry = self.library.get(doc_id)
+        if entry:
+            pixmap = QPixmap(entry.blank_path)
+            self.preview_label.setPixmap(
+                pixmap.scaled(300, 300, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            )
+
+    def add_document(self):
+        if not (self.blank_slot.path and self.filled_slot.path):
+            QMessageBox.warning(
+                self, "Missing files",
+                "Select both a blank template and a fully completed reference."
+            )
+            return
+
+        name, ok = QInputDialog.getText(
+            self, "Document name", "Name this document type:",
+            QLineEdit.Normal, "Untitled Document"
+        )
+        if not ok or not name.strip():
+            return
+
+        try:
+            self.library.add_document(name.strip(), self.blank_slot.path, self.filled_slot.path)
+            self.refresh_list()
+            QMessageBox.information(self, "Saved", f"\"{name}\" added to your document library.")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Could not save document: {e}")
+
+    def remove_selected(self):
+        item = self.list_widget.currentItem()
+        if item is None:
+            return
+        doc_id = item.data(Qt.UserRole)
+        entry = self.library.get(doc_id)
+        name = entry.name if entry else "this document"
+        confirm = QMessageBox.question(
+            self, "Remove document",
+            f"Remove \"{name}\" from the library? This deletes its stored images."
+        )
+        if confirm == QMessageBox.Yes:
+            self.library.remove_document(doc_id)
+            self.refresh_list()
+            self.preview_label.clear()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("DocAudit")
+        self.resize(900, 560)
+
+        self.library = DocumentLibrary()
+
+        tabs = QTabWidget()
+        self.check_tab = CheckTab(self.library)
+        self.library_tab = LibraryTab(self.library)
+        tabs.addTab(self.check_tab, "Check a Scan")
+        tabs.addTab(self.library_tab, "Document Library")
+
+        self.setCentralWidget(tabs)
 
 
 def main():

@@ -4,10 +4,17 @@ Windows tool to check whether a scanned/photographed document has been fully fil
 
 ## How it works
 
-1. Upload a blank template, a fully completed reference, and the document to check.
-2. Click Scan.
-3. DocAudit aligns the images, detects fields, and marks any incomplete fields in red.
-4. Download the annotated image.
+**Document Library tab** — add each document type once: upload its blank template
+and a fully completed reference, give it a name, and DocAudit stores both
+permanently (in `%APPDATA%/DocAudit/library`) along with a fingerprint of the page.
+
+**Check a Scan tab** — upload any new scan or photo. DocAudit recognizes which
+stored document type it matches, aligns it, detects fields, and marks any
+incomplete fields in red. Download the annotated image.
+
+There's no limit on how many document types you store, and no need to re-upload
+the blank/filled reference every time — once a document type is in the library,
+DocAudit remembers it.
 
 ## Download
 
